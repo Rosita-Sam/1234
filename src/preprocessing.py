@@ -6,39 +6,68 @@ import streamlit as st
 from src.data_loader import load_raw_statements, build_star_schema_sqlite, query_star_schema
 
 METRIC_SPEC: List[Tuple[str, str, List[str]]] = [
-    ("Revenue", "Income Statement", ["Revenue"]),
-    ("Cost_of_Revenue", "Income Statement", ["Cost of Revenue"]),
-    ("Gross_Profit", "Income Statement", ["Gross Profit"]),
-    ("Operating_Expenses", "Income Statement", ["Operating Expenses"]),
-    ("Operating_Income", "Income Statement", ["Operating Income"]),
+    ("Revenue", "Income Statement", ["Revenue", "Total Revenue", "Revenues", "Sales", "Net Revenue"]),
+    ("Cost_of_Revenue", "Income Statement", ["Cost of Revenue", "Cost of Goods Sold", "COGS", "Direct Costs"]),
+    ("Gross_Profit", "Income Statement", ["Gross Profit", "Gross Income"]),
+    ("Operating_Expenses", "Income Statement", ["Operating Expenses", "Total Operating Expenses", "SG&A", "Selling General and Admin"]),
+    ("Operating_Income", "Income Statement", ["Operating Income", "Operating Profit", "EBIT"]),
     ("EBITDA", "Income Statement", ["EBITDA"]),
-    ("Pretax_Income", "Income Statement", ["Pretax Income"]),
-    ("Income_Tax_Expense", "Income Statement", ["Income Tax Expense"]),
-    ("Net_Income", "Income Statement", ["Net Income"]),
-    ("Net_Income_to_Common", "Income Statement", ["Net Income to Common"]),
-    ("EPS_Basic", "Income Statement", ["EPS (Basic)"]),
-    ("EPS_Diluted", "Income Statement", ["EPS (Diluted)"]),
-    ("Shares_Basic", "Income Statement", ["Shares Outstanding (Basic)"]),
-    ("Operating_Cash_Flow", "Cash Flow", ["Operating Cash Flow"]),
-    ("Capital_Expenditures", "Cash Flow", ["Capital Expenditures"]),
-    ("Investing_Cash_Flow", "Cash Flow", ["Investing Cash Flow"]),
-    ("Financing_Cash_Flow", "Cash Flow", ["Financing Cash Flow"]),
-    ("Free_Cash_Flow", "Cash Flow", ["Free Cash Flow"]),
-    ("Cash_and_Equivalents", "Balance Sheet", ["Cash & Equivalents"]),
-    ("Cash_and_ST_Investments", "Balance Sheet", ["Cash & Short-Term Investments"]),
-    ("Total_Current_Assets", "Balance Sheet", ["Total Current Assets"]),
-    ("Total_Assets", "Balance Sheet", ["Total Assets"]),
-    ("Total_Current_Liabilities", "Balance Sheet", ["Total Current Liabilities"]),
-    ("Total_Liabilities", "Balance Sheet", ["Total Liabilities"]),
-    ("Shareholders_Equity", "Balance Sheet", ["Shareholders' Equity"]),
-    ("Total_Debt", "Balance Sheet", ["Total Debt"]),
-    ("Working_Capital", "Balance Sheet", ["Working Capital"]),
+    ("Pretax_Income", "Income Statement", ["Pretax Income", "EBT", "Income Before Taxes", "Profit Before Tax"]),
+    ("Income_Tax_Expense", "Income Statement", ["Income Tax Expense", "Income Taxes", "Tax Provision"]),
+    ("Net_Income", "Income Statement", ["Net Income", "Net Profit", "Profit for the Period"]),
+    ("Net_Income_to_Common", "Income Statement", ["Net Income to Common", "Net Income Available to Common"]),
+    ("EPS_Basic", "Income Statement", ["EPS (Basic)", "Basic EPS", "Earnings Per Share Basic"]),
+    ("EPS_Diluted", "Income Statement", ["EPS (Diluted)", "Diluted EPS", "Earnings Per Share Diluted"]),
+    ("Shares_Basic", "Income Statement", ["Shares Outstanding (Basic)", "Basic Weighted Average Shares", "Weighted Average Shares"]),
+    ("Operating_Cash_Flow", "Cash Flow", ["Operating Cash Flow", "Cash from Operating Activities", "Net Cash Provided by Operating Activities", "Cash Flows from Operating Activities"]),
+    ("Capital_Expenditures", "Cash Flow", ["Capital Expenditures", "CapEx", "Purchase of Property Plant and Equipment", "Additions to Property Plant and Equipment"]),
+    ("Investing_Cash_Flow", "Cash Flow", ["Investing Cash Flow", "Cash from Investing Activities", "Net Cash Used in Investing Activities", "Cash Flows from Investing Activities"]),
+    ("Financing_Cash_Flow", "Cash Flow", ["Financing Cash Flow", "Cash from Financing Activities", "Net Cash Provided by Financing Activities", "Cash Flows from Financing Activities"]),
+    ("Free_Cash_Flow", "Cash Flow", ["Free Cash Flow", "FCF"]),
+    ("Cash_and_Equivalents", "Balance Sheet", ["Cash & Equivalents", "Cash and Cash Equivalents", "Cash", "Cash and Equivalents"]),
+    ("Cash_and_ST_Investments", "Balance Sheet", ["Cash & Short-Term Investments", "Cash and Short Term Investments", "Cash and Marketable Securities"]),
+    ("Total_Current_Assets", "Balance Sheet", ["Total Current Assets", "Current Assets"]),
+    ("Total_Assets", "Balance Sheet", ["Total Assets", "Assets"]),
+    ("Total_Current_Liabilities", "Balance Sheet", ["Total Current Liabilities", "Current Liabilities"]),
+    ("Total_Liabilities", "Balance Sheet", ["Total Liabilities", "Liabilities"]),
+    ("Shareholders_Equity", "Balance Sheet", ["Shareholders' Equity", "Stockholders' Equity", "Total Equity", "Total Shareholders Equity", "Shareholders Equity"]),
+    ("Total_Debt", "Balance Sheet", ["Total Debt", "Debt", "Short and Long Term Debt", "Total Borrowings"]),
+    ("Working_Capital", "Balance Sheet", ["Working Capital", "Net Working Capital"]),
 ]
 
 
 def _norm(val: str) -> str:
-    s = str(val).lower().replace("&", " and ")
+    s = str(val).lower().replace("&", " and ").replace("'", "")
     return "_".join("".join(ch if ch.isalnum() else " " for ch in s).split())
+
+
+def _match_metric(sub_df: pd.DataFrame, candidates: List[str]) -> pd.DataFrame:
+    if sub_df.empty:
+        return pd.DataFrame()
+
+    cand_norms = [_norm(c) for c in candidates]
+    exact = sub_df[sub_df["_item_norm"].isin(cand_norms)].copy()
+    if not exact.empty:
+        exact["priority"] = exact["_item_norm"].apply(lambda x: cand_norms.index(x))
+        return exact.sort_values("priority").drop_duplicates(subset=["company", "period_end_date"])
+
+    # Fallback partial token match if exact alias wasn't found
+    matched_rows = []
+    for idx, c_norm in enumerate(cand_norms):
+        tokens = [t for t in c_norm.split("_") if len(t) > 2]
+        if not tokens:
+            continue
+        mask = sub_df["_item_norm"].apply(lambda item: all(tok in item.split("_") for tok in tokens))
+        part = sub_df[mask].copy()
+        if not part.empty:
+            part["priority"] = idx
+            matched_rows.append(part)
+
+    if not matched_rows:
+        return pd.DataFrame()
+
+    combined = pd.concat(matched_rows, ignore_index=True)
+    return combined.sort_values("priority").drop_duplicates(subset=["company", "period_end_date"])
 
 
 def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
@@ -62,23 +91,16 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
 
     for col_name, stmt, candidate_items in METRIC_SPEC:
         stmt_target = _norm(stmt)
-        cand_norms = [_norm(x) for x in candidate_items]
+        stmt_sub = long_norm[long_norm["_stmt_norm"] == stmt_target]
+        chosen = _match_metric(stmt_sub, candidate_items)
 
-        sub = long_norm[
-            (long_norm["_stmt_norm"] == stmt_target)
-            & (long_norm["_item_norm"].isin(cand_norms))
-        ].copy()
-
-        if sub.empty:
+        if chosen.empty:
             wide[col_name] = np.nan
             validation_notes.append(f"Missing metric '{col_name}' from '{stmt}'.")
             continue
 
-        sub["priority"] = sub["_item_norm"].apply(lambda x: cand_norms.index(x))
-        sub = sub.sort_values("priority").drop_duplicates(subset=["company", "period_end_date"])
-
         wide = wide.merge(
-            sub[["company", "period_end_date", "value"]].rename(columns={"value": col_name}),
+            chosen[["company", "period_end_date", "value"]].rename(columns={"value": col_name}),
             on=["company", "period_end_date"],
             how="left",
         )
