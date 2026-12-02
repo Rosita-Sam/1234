@@ -1,13 +1,14 @@
 from pathlib import Path
 import re
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
-def _normalize_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_")
+def _norm(val: Any) -> str:
+    s = str(val).lower().replace("&", " and ").replace("'", "")
+    return "_".join("".join(ch if ch.isalnum() else " " for ch in s).split())
 
 
 def _find_excel_files() -> List[Path]:
@@ -23,42 +24,60 @@ def _find_excel_files() -> List[Path]:
                 if key not in seen:
                     seen.add(key)
                     found.append(f)
-    return found
+    return sorted(found, key=lambda p: p.name.lower())
 
 
 def _detect_company(filename: str) -> Tuple[str, str]:
     low = filename.lower()
-    if low.startswith("e_") or "efih" in low or "efinance" in low or "e-finance" in low:
+    if re.search(r"(^|[^a-z])(e|efih|efinance|e_finance)([^a-z]|$)", low):
         return "EFIH", "e-Finance"
-    if low.startswith("f_") or "fwry" in low or "fawry" in low:
+    if re.search(r"(^|[^a-z])(f|fwry|fawry)([^a-z]|$)", low):
         return "FWRY", "Fawry"
     return "UNKNOWN", filename
 
 
-def _detect_statement(filename: str) -> str:
-    n = _normalize_name(filename)
-    if "balance" in n:
+def _detect_statement(filename: str, text_hint: str = "") -> Optional[str]:
+    combined = _norm(f"{filename} {text_hint}")
+    if "balance" in combined or "bs" in combined.split("_"):
         return "Balance Sheet"
-    if "cash" in n and "flow" in n:
+    if ("cash" in combined and "flow" in combined) or "cf" in combined.split("_"):
         return "Cash Flow"
-    if "income" in n or "satatement" in n or "statement" in n:
+    if "income" in combined or "satatement" in combined or "statement" in combined or "pnl" in combined.split("_"):
         return "Income Statement"
-    return "Other"
+    return None
 
 
-def _parse_period(col_name: str):
-    s = str(col_name).strip()
-    dt = pd.to_datetime(s, errors="coerce")
-    if pd.isna(dt):
-        m = re.search(r"(20\d{2})\D*Q([1-4])", s, re.IGNORECASE)
-        if m:
-            year = int(m.group(1))
-            q = int(m.group(2))
-            month_map = {1: 3, 2: 6, 3: 9, 4: 12}
-            dt = pd.Timestamp(year=year, month=month_map[q], day=1) + pd.offsets.MonthEnd(0)
+def _parse_period(val: Any) -> Optional[Dict[str, Any]]:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    if isinstance(val, (pd.Timestamp,)):
+        dt = val
+    else:
+        s = str(val).strip()
+        if not s or s.lower() in {"nan", "none", "nat", "total", "ytd", "fy", "annual"}:
+            return None
+        dt = pd.to_datetime(s, errors="coerce")
+        if pd.isna(dt):
+            m = re.search(r"\b(20\d{2})\s*[-_/ ]?\s*Q([1-4])\b", s, re.IGNORECASE)
+            if not m:
+                m = re.search(r"\bQ([1-4])\s*[-_/ ]?\s*(20\d{2})\b", s, re.IGNORECASE)
+                if m:
+                    q, year = int(m.group(1)), int(m.group(2))
+                else:
+                    m = None
+            else:
+                year, q = int(m.group(1)), int(m.group(2))
+
+            if m:
+                month_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
+                dt = pd.to_datetime(f"{year}-{month_end}", errors="coerce")
+
     if pd.isna(dt):
         return None
+
     year = int(dt.year)
+    if year < 2000 or year > 2100:
+        return None
     q = int((dt.month - 1) // 3 + 1)
     return {
         "period_end_date": dt.strftime("%Y-%m-%d"),
@@ -71,85 +90,195 @@ def _parse_period(col_name: str):
     }
 
 
+def _to_float(val: Any) -> Optional[float]:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return None if pd.isna(num) else num
+    s = str(val).strip()
+    if not s or s in {"-", "--", "—", "N/A", "n/a", "NA", "na", ""}:
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1].strip()
+    s = re.sub(r"[^\d.\-+eE]", "", s)
+    if not s or s in {".", "-", "+"}:
+        return None
+    try:
+        num = float(s)
+        return -num if neg else num
+    except ValueError:
+        return None
+
+
+def _extract_rows_from_grid(
+    grid: pd.DataFrame,
+    company_code: str,
+    company_name: str,
+    default_stmt: str,
+) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    if grid is None or grid.empty:
+        return records
+
+    n_rows, n_cols = grid.shape
+    best_header_row = 0
+    best_period_cols: Dict[int, Dict[str, Any]] = {}
+
+    # Find the row that contains the most valid period headers
+    for r in range(min(n_rows, 15)):
+        p_cols: Dict[int, Dict[str, Any]] = {}
+        for c in range(n_cols):
+            p_info = _parse_period(grid.iat[r, c])
+            if p_info is not None:
+                p_cols[c] = p_info
+        if len(p_cols) > len(best_period_cols):
+            best_period_cols = p_cols
+            best_header_row = r
+
+    # Case A: Standard layout (periods in columns, line items in rows)
+    if best_period_cols:
+        period_col_set = set(best_period_cols.keys())
+        candidate_item_cols = [c for c in range(n_cols) if c not in period_col_set]
+        if not candidate_item_cols:
+            candidate_item_cols = [0]
+
+        for r in range(best_header_row + 1, n_rows):
+            line_item = ""
+            for ic in candidate_item_cols:
+                v = grid.iat[r, ic]
+                if v is not None and not (isinstance(v, float) and pd.isna(v)):
+                    txt = str(v).strip()
+                    if txt and _parse_period(txt) is None and _to_float(txt) is None:
+                        line_item = txt
+                        break
+            if not line_item:
+                continue
+
+            stmt = _detect_statement(default_stmt, line_item) or default_stmt
+            for c, p_info in best_period_cols.items():
+                val = _to_float(grid.iat[r, c])
+                if val is None:
+                    continue
+                records.append(
+                    {
+                        "company": company_code,
+                        "company_name": company_name,
+                        "period_end_date": p_info["period_end_date"],
+                        "period_dt": p_info["period_dt"],
+                        "year": p_info["year"],
+                        "quarter": p_info["quarter"],
+                        "quarter_num": p_info["quarter_num"],
+                        "year_quarter": p_info["year_quarter"],
+                        "is_year_end": p_info["is_year_end"],
+                        "raw_item_name": f"{stmt.lower()}_{line_item}",
+                        "line_item": line_item,
+                        "metric_name": _norm(line_item),
+                        "statement_type": stmt,
+                        "statement": stmt,
+                        "metric_category": stmt,
+                        "value": val,
+                    }
+                )
+        return records
+
+    # Case B: Transposed layout (periods in rows, line items in columns)
+    period_rows: Dict[int, Dict[str, Any]] = {}
+    for r in range(n_rows):
+        for c in range(min(n_cols, 3)):
+            p_info = _parse_period(grid.iat[r, c])
+            if p_info is not None:
+                period_rows[r] = p_info
+                break
+
+    if period_rows:
+        header_candidates = [r for r in range(n_rows) if r not in period_rows]
+        for c in range(n_cols):
+            line_item = ""
+            for hr in header_candidates:
+                v = grid.iat[hr, c]
+                if v is not None and not (isinstance(v, float) and pd.isna(v)):
+                    txt = str(v).strip()
+                    if txt and _parse_period(txt) is None and _to_float(txt) is None:
+                        line_item = txt
+                        break
+            if not line_item:
+                continue
+
+            stmt = _detect_statement(default_stmt, line_item) or default_stmt
+            for r, p_info in period_rows.items():
+                val = _to_float(grid.iat[r, c])
+                if val is None:
+                    continue
+                records.append(
+                    {
+                        "company": company_code,
+                        "company_name": company_name,
+                        "period_end_date": p_info["period_end_date"],
+                        "period_dt": p_info["period_dt"],
+                        "year": p_info["year"],
+                        "quarter": p_info["quarter"],
+                        "quarter_num": p_info["quarter_num"],
+                        "year_quarter": p_info["year_quarter"],
+                        "is_year_end": p_info["is_year_end"],
+                        "raw_item_name": f"{stmt.lower()}_{line_item}",
+                        "line_item": line_item,
+                        "metric_name": _norm(line_item),
+                        "statement_type": stmt,
+                        "statement": stmt,
+                        "metric_category": stmt,
+                        "value": val,
+                    }
+                )
+
+    return records
+
+
 def _read_excel_statements() -> Tuple[pd.DataFrame, List[str], List[str]]:
     files = _find_excel_files()
     if not files:
-        return pd.DataFrame(), ["No .xlsx files found"], ["No Excel files detected in repo."]
+        return pd.DataFrame(), ["No .xlsx files found"], ["No Excel files detected in repository."]
 
-    frames: List[pd.DataFrame] = []
+    all_records: List[Dict[str, Any]] = []
     notes: List[str] = []
 
     for path in files:
-        company_code, company_name = _detect_company(path.name)
-        stmt_type = _detect_statement(path.name)
-        if company_code == "UNKNOWN" or stmt_type == "Other":
-            continue
+        file_company_code, file_company_name = _detect_company(path.name)
+        file_stmt = _detect_statement(path.name)
 
         try:
-            excel_file = pd.ExcelFile(path)
+            xl = pd.ExcelFile(path)
         except Exception as exc:
-            notes.append(f"Failed reading {path.name}: {exc}")
+            notes.append(f"Error opening {path.name}: {exc}")
             continue
 
-        file_rows = 0
-        for sheet in excel_file.sheet_names:
+        file_count = 0
+        for sheet in xl.sheet_names:
+            c_code, c_name = file_company_code, file_company_name
+            if c_code == "UNKNOWN":
+                c_code, c_name = _detect_company(sheet)
+            stmt = file_stmt or _detect_statement(sheet)
+            if c_code == "UNKNOWN" or stmt is None:
+                continue
+
             try:
-                raw = pd.read_excel(path, sheet_name=sheet)
+                grid = pd.read_excel(path, sheet_name=sheet, header=None)
             except Exception:
                 continue
-            if raw is None or raw.empty or len(raw.columns) < 2:
-                continue
 
-            item_col = raw.columns[0]
-            period_cols = {}
-            for c in raw.columns[1:]:
-                p_info = _parse_period(c)
-                if p_info is not None:
-                    period_cols[c] = p_info
+            recs = _extract_rows_from_grid(grid, c_code, c_name, stmt)
+            all_records.extend(recs)
+            file_count += len(recs)
 
-            if not period_cols:
-                continue
+        notes.append(f"{path.name}: {file_count} records")
 
-            for _, row in raw.iterrows():
-                item_val = row[item_col]
-                if pd.isna(item_val) or str(item_val).strip() == "":
-                    continue
-                line_item = str(item_val).strip()
-                raw_item_name = f"{stmt_type.lower()}_{line_item}"
-                metric_name = _normalize_name(line_item)
+    if not all_records:
+        return pd.DataFrame(), ["No records parsed from Excel files"], notes
 
-                for col_c, p_info in period_cols.items():
-                    val = pd.to_numeric(row[col_c], errors="coerce")
-                    if pd.isna(val):
-                        continue
-                    frames.append(
-                        {
-                            "company": company_code,
-                            "company_name": company_name,
-                            "period_end_date": p_info["period_end_date"],
-                            "period_dt": p_info["period_dt"],
-                            "year": p_info["year"],
-                            "quarter": p_info["quarter"],
-                            "quarter_num": p_info["quarter_num"],
-                            "year_quarter": p_info["year_quarter"],
-                            "is_year_end": p_info["is_year_end"],
-                            "raw_item_name": raw_item_name,
-                            "line_item": line_item,
-                            "metric_name": metric_name,
-                            "statement_type": stmt_type,
-                            "statement": stmt_type,
-                            "metric_category": stmt_type,
-                            "value": float(val),
-                        }
-                    )
-                    file_rows += 1
-
-        notes.append(f"Loaded {file_rows} rows from {path.name} -> {company_code} | {stmt_type}")
-
-    if not frames:
-        return pd.DataFrame(), ["Parsed 0 rows from Excel files"], notes
-
-    df = pd.DataFrame(frames).drop_duplicates(
+    df = pd.DataFrame(all_records)
+    df = df.dropna(subset=["value", "period_dt"]).drop_duplicates(
         subset=["company", "statement", "line_item", "period_end_date"], keep="first"
     )
     return df, [], notes
