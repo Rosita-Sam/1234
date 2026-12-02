@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-Created on Tue Nov 24 02:30:33 2026
-
-@author: hp
-"""
-
-"""
-Data Preprocessing & Wide Analytical Dataset Builder.
-Transforms normalized Star Schema facts into clean quarterly and annual DataFrames
-with validated financial statement routing (no cross-metric fallback).
-"""
 from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
@@ -17,7 +5,6 @@ import streamlit as st
 
 from src.data_loader import load_raw_statements, build_star_schema_sqlite, query_star_schema
 
-# Canonical metric mapping: (output_column_name, statement_name, exact_line_item_names)
 METRIC_SPEC: List[Tuple[str, str, List[str]]] = [
     ("Revenue", "Income Statement", ["Revenue"]),
     ("Cost_of_Revenue", "Income Statement", ["Cost of Revenue"]),
@@ -55,10 +42,6 @@ def _norm(val: str) -> str:
 
 
 def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
-    """
-    Pivot validated financial statement items into a clean quarterly wide table
-    indexed by (company, year, quarter_num, quarter, year_quarter, period_end_date).
-    """
     validation_notes: List[str] = []
 
     if long_df.empty:
@@ -91,7 +74,6 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
             validation_notes.append(f"Missing metric '{col_name}' from '{stmt}'.")
             continue
 
-        # Deduplicate if multiple aliases exist, preferring order in candidate_items
         sub["priority"] = sub["_item_norm"].apply(lambda x: cand_norms.index(x))
         sub = sub.sort_values("priority").drop_duplicates(subset=["company", "period_end_date"])
 
@@ -101,7 +83,6 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
             how="left",
         )
 
-    # Audit check: confirm Operating Cash Flow and Free Cash Flow are distinct series
     if "Operating_Cash_Flow" in wide.columns and "Free_Cash_Flow" in wide.columns:
         identical = np.allclose(
             wide["Operating_Cash_Flow"].fillna(0),
@@ -112,7 +93,6 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
                 "ALERT: Operating Cash Flow and Free Cash Flow values are identical across all periods. Check Cash Flow mapping."
             )
 
-    # Derived profitability & financial ratios (quarterly)
     wide["Gross_Margin_Pct"] = np.where(wide["Revenue"] != 0, (wide["Gross_Profit"] / wide["Revenue"]) * 100, np.nan)
     wide["Operating_Margin_Pct"] = np.where(wide["Revenue"] != 0, (wide["Operating_Income"] / wide["Revenue"]) * 100, np.nan)
     wide["Net_Margin_Pct"] = np.where(wide["Revenue"] != 0, (wide["Net_Income"] / wide["Revenue"]) * 100, np.nan)
@@ -124,7 +104,6 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
     wide["ROE_Quarterly_Pct"] = np.where(wide["Shareholders_Equity"] != 0, (wide["Net_Income"] / wide["Shareholders_Equity"]) * 100, np.nan)
     wide["ROA_Quarterly_Pct"] = np.where(wide["Total_Assets"] != 0, (wide["Net_Income"] / wide["Total_Assets"]) * 100, np.nan)
 
-    # Chronological QoQ and YoY growth per company
     wide = wide.sort_values(["company", "period_dt"]).reset_index(drop=True)
     for col in ["Revenue", "Net_Income", "EPS_Basic", "Operating_Cash_Flow", "Free_Cash_Flow", "Total_Assets"]:
         wide[f"{col}_QoQ_Pct"] = wide.groupby("company")[col].pct_change(periods=1) * 100
@@ -134,13 +113,6 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
 
 
 def build_annual_dataset(quarterly_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregate quarterly data into annual figures using accounting-accurate rules:
-      - Income Statement & Cash Flow flow items: SUM across quarters in the fiscal year.
-      - EPS: MEAN across quarters (preserving existing notebook annual averaging method)
-             AND SUM across quarters (cumulative annual EPS) both retained for transparency.
-      - Balance Sheet point-in-time items: YEAR-END (Q4 / latest quarter in year) balance, NOT summed.
-    """
     if quarterly_df.empty:
         return pd.DataFrame()
 
@@ -176,11 +148,9 @@ def build_annual_dataset(quarterly_df: pd.DataFrame) -> pd.DataFrame:
         "Working_Capital",
     ]
 
-    # Flow sums
     agg_flows = df.groupby(["company", "company_name", "year"], as_index=False)[flow_cols].sum(min_count=1)
     q_counts = df.groupby(["company", "year"], as_index=False)["quarter_num"].count().rename(columns={"quarter_num": "quarters_reported"})
 
-    # EPS annual average (notebook convention) + annual sum
     agg_eps = df.groupby(["company", "year"], as_index=False).agg(
         EPS_Basic_Avg=("EPS_Basic", "mean"),
         EPS_Basic_Sum=("EPS_Basic", "sum"),
@@ -188,14 +158,12 @@ def build_annual_dataset(quarterly_df: pd.DataFrame) -> pd.DataFrame:
         EPS_Diluted_Sum=("EPS_Diluted", "sum"),
     )
 
-    # Balance sheet year-end (last reported quarter of each year)
     ye_df = df.sort_values("quarter_num").groupby(["company", "year"], as_index=False).last()[["company", "year"] + stock_cols]
 
     annual = agg_flows.merge(q_counts, on=["company", "year"], how="left")
     annual = annual.merge(agg_eps, on=["company", "year"], how="left")
     annual = annual.merge(ye_df, on=["company", "year"], how="left")
 
-    # Annual profitability & leverage ratios
     annual["Gross_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Gross_Profit"] / annual["Revenue"]) * 100, np.nan)
     annual["Operating_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Operating_Income"] / annual["Revenue"]) * 100, np.nan)
     annual["Net_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Net_Income"] / annual["Revenue"]) * 100, np.nan)
@@ -215,13 +183,6 @@ def build_annual_dataset(quarterly_df: pd.DataFrame) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def get_processed_data() -> Dict:
-    """
-    Cached end-to-end ETL pipeline:
-      1. Read original Excel statements
-      2. Populate SQLite Star Schema
-      3. Query normalized facts
-      4. Build quarterly & annual analytical DataFrames
-    """
     raw_long, missing_files, loaded_map = load_raw_statements()
     if raw_long.empty:
         return {
