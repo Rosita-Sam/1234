@@ -56,14 +56,17 @@ def _parse_period(val: Any) -> Optional[Dict[str, Any]]:
     if isinstance(val, (pd.Timestamp,)):
         dt = val
     elif isinstance(val, (int, float)):
-        # Ignore bare integers like 2056 or serial numbers unless explicitly a date object
-        return None
+        # Accept clean 4-digit financial years (2000..2030) as year-end Q4
+        if isinstance(val, int) or (isinstance(val, float) and float(val).is_integer()):
+            yr = int(val)
+            if 2000 <= yr <= 2030:
+                dt = pd.Timestamp(year=yr, month=12, day=31)
     else:
         s = str(val).strip()
         if not s or s.lower() in {"nan", "none", "nat", "total", "ytd", "fy", "annual"}:
             return None
 
-        # Match YYYY-Qn or Qn-YYYY or Qn YYYY
+        # Match YYYY-Qn / YYYYQn / Qn YYYY / Qn-YYYY
         m = re.search(r"\b(20\d{2})\s*[-_/ ]?\s*Q([1-4])\b", s, re.IGNORECASE)
         if m:
             year, q = int(m.group(1)), int(m.group(2))
@@ -75,14 +78,18 @@ def _parse_period(val: Any) -> Optional[Dict[str, Any]]:
                 q, year = int(m2.group(1)), int(m2.group(2))
                 month_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
                 dt = pd.to_datetime(f"{year}-{month_end}", errors="coerce")
-            elif re.search(r"(20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]20\d{2}|[A-Za-z]{3,9}\s+\d{1,2},?\s+20\d{2}|[A-Za-z]{3,9}\s+20\d{2})", s):
-                dt = pd.to_datetime(s, errors="coerce")
+            elif re.fullmatch(r"20\d{2}", s):
+                dt = pd.Timestamp(year=int(s), month=12, day=31)
+            else:
+                parsed = pd.to_datetime(s, errors="coerce")
+                if not pd.isna(parsed) and 2000 <= int(parsed.year) <= 2030:
+                    dt = parsed
 
     if pd.isna(dt):
         return None
 
     year = int(dt.year)
-    if year < 2000 or year > 2035:
+    if year < 2000 or year > 2030:
         return None
 
     q = int((dt.month - 1) // 3 + 1)
