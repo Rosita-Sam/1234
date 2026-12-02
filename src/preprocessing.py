@@ -49,6 +49,11 @@ METRIC_SPEC: List[Tuple[str, str, List[str]]] = [
 ]
 
 
+def _norm(val: str) -> str:
+    s = str(val).lower().replace("&", " and ")
+    return "_".join("".join(ch if ch.isalnum() else " " for ch in s).split())
+
+
 def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
     """
     Pivot validated financial statement items into a clean quarterly wide table
@@ -68,10 +73,17 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
 
     wide = base_keys.copy()
 
+    long_norm = long_df.copy()
+    long_norm["_stmt_norm"] = long_norm["statement"].apply(_norm)
+    long_norm["_item_norm"] = long_norm["line_item"].apply(_norm)
+
     for col_name, stmt, candidate_items in METRIC_SPEC:
-        sub = long_df[
-            (long_df["statement"] == stmt)
-            & (long_df["line_item"].isin(candidate_items))
+        stmt_target = _norm(stmt)
+        cand_norms = [_norm(x) for x in candidate_items]
+
+        sub = long_norm[
+            (long_norm["_stmt_norm"] == stmt_target)
+            & (long_norm["_item_norm"].isin(cand_norms))
         ].copy()
 
         if sub.empty:
@@ -80,7 +92,7 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
             continue
 
         # Deduplicate if multiple aliases exist, preferring order in candidate_items
-        sub["priority"] = sub["line_item"].apply(lambda x: candidate_items.index(x))
+        sub["priority"] = sub["_item_norm"].apply(lambda x: cand_norms.index(x))
         sub = sub.sort_values("priority").drop_duplicates(subset=["company", "period_end_date"])
 
         wide = wide.merge(
@@ -89,7 +101,7 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
             how="left",
         )
 
-        # Audit check: confirm Operating Cash Flow and Free Cash Flow are distinct series
+    # Audit check: confirm Operating Cash Flow and Free Cash Flow are distinct series
     if "Operating_Cash_Flow" in wide.columns and "Free_Cash_Flow" in wide.columns:
         identical = np.allclose(
             wide["Operating_Cash_Flow"].fillna(0),
@@ -105,134 +117,4 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
     wide["Operating_Margin_Pct"] = np.where(wide["Revenue"] != 0, (wide["Operating_Income"] / wide["Revenue"]) * 100, np.nan)
     wide["Net_Margin_Pct"] = np.where(wide["Revenue"] != 0, (wide["Net_Income"] / wide["Revenue"]) * 100, np.nan)
     wide["FCF_Margin_Pct"] = np.where(wide["Revenue"] != 0, (wide["Free_Cash_Flow"] / wide["Revenue"]) * 100, np.nan)
-    wide["OCF_to_NI_Ratio"] = np.where(wide["Net_Income"] != 0, wide["Operating_Cash_Flow"] / wide["Net_Income"], np.nan)
-    wide["Debt_to_Equity"] = np.where(wide["Shareholders_Equity"] != 0, wide["Total_Debt"] / wide["Shareholders_Equity"], np.nan)
-    wide["Liabilities_to_Assets_Pct"] = np.where(wide["Total_Assets"] != 0, (wide["Total_Liabilities"] / wide["Total_Assets"]) * 100, np.nan)
-    wide["Current_Ratio"] = np.where(wide["Total_Current_Liabilities"] != 0, wide["Total_Current_Assets"] / wide["Total_Current_Liabilities"], np.nan)
-    wide["ROE_Quarterly_Pct"] = np.where(wide["Shareholders_Equity"] != 0, (wide["Net_Income"] / wide["Shareholders_Equity"]) * 100, np.nan)
-    wide["ROA_Quarterly_Pct"] = np.where(wide["Total_Assets"] != 0, (wide["Net_Income"] / wide["Total_Assets"]) * 100, np.nan)
-
-    # Chronological QoQ and YoY growth per company
-    wide = wide.sort_values(["company", "period_dt"]).reset_index(drop=True)
-    for col in ["Revenue", "Net_Income", "EPS_Basic", "Operating_Cash_Flow", "Free_Cash_Flow", "Total_Assets"]:
-        wide[f"{col}_QoQ_Pct"] = wide.groupby("company")[col].pct_change(periods=1) * 100
-        wide[f"{col}_YoY_Pct"] = wide.groupby("company")[col].pct_change(periods=4) * 100
-
-    return wide, validation_notes
-
-
-def build_annual_dataset(quarterly_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregate quarterly data into annual figures using accounting-accurate rules:
-      - Income Statement & Cash Flow flow items: SUM across quarters in the fiscal year.
-      - EPS: MEAN across quarters (preserving existing notebook annual averaging method)
-             AND SUM across quarters (cumulative annual EPS) both retained for transparency.
-      - Balance Sheet point-in-time items: YEAR-END (Q4 / latest quarter in year) balance, NOT summed.
-    """
-    if quarterly_df.empty:
-        return pd.DataFrame()
-
-    df = quarterly_df.sort_values(["company", "year", "quarter_num"]).copy()
-
-    flow_cols = [
-        "Revenue",
-        "Cost_of_Revenue",
-        "Gross_Profit",
-        "Operating_Expenses",
-        "Operating_Income",
-        "EBITDA",
-        "Pretax_Income",
-        "Income_Tax_Expense",
-        "Net_Income",
-        "Net_Income_to_Common",
-        "Operating_Cash_Flow",
-        "Capital_Expenditures",
-        "Investing_Cash_Flow",
-        "Financing_Cash_Flow",
-        "Free_Cash_Flow",
-    ]
-
-    stock_cols = [
-        "Cash_and_Equivalents",
-        "Cash_and_ST_Investments",
-        "Total_Current_Assets",
-        "Total_Assets",
-        "Total_Current_Liabilities",
-        "Total_Liabilities",
-        "Shareholders_Equity",
-        "Total_Debt",
-        "Working_Capital",
-    ]
-
-    # Flow sums
-    agg_flows = df.groupby(["company", "company_name", "year"], as_index=False)[flow_cols].sum(min_count=1)
-    q_counts = df.groupby(["company", "year"], as_index=False)["quarter_num"].count().rename(columns={"quarter_num": "quarters_reported"})
-
-    # EPS annual average (notebook convention) + annual sum
-    agg_eps = df.groupby(["company", "year"], as_index=False).agg(
-        EPS_Basic_Avg=("EPS_Basic", "mean"),
-        EPS_Basic_Sum=("EPS_Basic", "sum"),
-        EPS_Diluted_Avg=("EPS_Diluted", "mean"),
-        EPS_Diluted_Sum=("EPS_Diluted", "sum"),
-    )
-
-    # Balance sheet year-end (last reported quarter of each year)
-    ye_df = df.sort_values("quarter_num").groupby(["company", "year"], as_index=False).last()[["company", "year"] + stock_cols]
-
-    annual = agg_flows.merge(q_counts, on=["company", "year"], how="left")
-    annual = annual.merge(agg_eps, on=["company", "year"], how="left")
-    annual = annual.merge(ye_df, on=["company", "year"], how="left")
-
-    # Annual profitability & leverage ratios
-    annual["Gross_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Gross_Profit"] / annual["Revenue"]) * 100, np.nan)
-    annual["Operating_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Operating_Income"] / annual["Revenue"]) * 100, np.nan)
-    annual["Net_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Net_Income"] / annual["Revenue"]) * 100, np.nan)
-    annual["FCF_Margin_Pct"] = np.where(annual["Revenue"] != 0, (annual["Free_Cash_Flow"] / annual["Revenue"]) * 100, np.nan)
-    annual["OCF_to_NI_Ratio"] = np.where(annual["Net_Income"] != 0, annual["Operating_Cash_Flow"] / annual["Net_Income"], np.nan)
-    annual["Liabilities_to_Assets_Pct"] = np.where(annual["Total_Assets"] != 0, (annual["Total_Liabilities"] / annual["Total_Assets"]) * 100, np.nan)
-    annual["Debt_to_Equity"] = np.where(annual["Shareholders_Equity"] != 0, annual["Total_Debt"] / annual["Shareholders_Equity"], np.nan)
-    annual["ROE_Annual_Pct"] = np.where(annual["Shareholders_Equity"] != 0, (annual["Net_Income"] / annual["Shareholders_Equity"]) * 100, np.nan)
-    annual["ROA_Annual_Pct"] = np.where(annual["Total_Assets"] != 0, (annual["Net_Income"] / annual["Total_Assets"]) * 100, np.nan)
-
-    annual = annual.sort_values(["company", "year"]).reset_index(drop=True)
-    for col in ["Revenue", "Net_Income", "EPS_Basic_Avg", "EPS_Basic_Sum", "Operating_Cash_Flow", "Free_Cash_Flow", "Total_Assets", "Total_Liabilities"]:
-        annual[f"{col}_YoY_Pct"] = annual.groupby("company")[col].pct_change(periods=1) * 100
-
-    return annual
-
-
-@st.cache_data(show_spinner=False)
-def get_processed_data() -> Dict:
-    """
-    Cached end-to-end ETL pipeline:
-      1. Read original Excel statements
-      2. Populate SQLite Star Schema
-      3. Query normalized facts
-      4. Build quarterly & annual analytical DataFrames
-    """
-    raw_long, missing_files, loaded_map = load_raw_statements()
-    if raw_long.empty:
-        return {
-            "long_df": pd.DataFrame(),
-            "quarterly_df": pd.DataFrame(),
-            "annual_df": pd.DataFrame(),
-            "missing_files": missing_files,
-            "loaded_map": loaded_map,
-            "validation_notes": ["Critical: No source Excel files could be loaded."],
-            "db_path": None,
-        }
-
-    db_path = build_star_schema_sqlite(raw_long)
-    star_long = query_star_schema(db_path)
-    quarterly_df, validation_notes = build_quarterly_dataset(star_long)
-    annual_df = build_annual_dataset(quarterly_df)
-
-    return {
-        "long_df": star_long,
-        "quarterly_df": quarterly_df,
-        "annual_df": annual_df,
-        "missing_files": missing_files,
-        "loaded_map": loaded_map,
-        "validation_notes": validation_notes,
-        "db_path": str(db_path),
-    }
+    wide["OCF_to_NI_Ratio"] = np.where(wide["Net_Income"] != 0, wide["Operating_Cash_Flow"] / wide["Net_Income"],
