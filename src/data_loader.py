@@ -52,20 +52,19 @@ def _read_from_v2_star_db() -> Tuple[pd.DataFrame, List[str], List[str]]:
     df["period_dt"] = pd.to_datetime(df["period_end_date"], errors="coerce")
     df["is_year_end"] = df["quarter_num"] == 4
 
-    df["metric_name"] = df["raw_item_name"].apply(
-        lambda s: s.split("_", 1)[1].strip() if "_" in str(s) else str(s).strip()
+ df["metric_name"] = df["raw_item_name"].apply(
+        lambda s: s.split("_", 1)[1].strip().replace(" ", "_") if "_" in str(s) else str(s).strip().replace(" ", "_")
     )
 
     def _fix_stmt(row):
         low = str(row["raw_item_name"]).lower()
-        if low.startswith("income statement_"):
+        if "income" in low:
             return "Income Statement"
-        if low.startswith("balance_"):
+        if "balance" in low:
             return "Balance Sheet"
-        if low.startswith("cash flow_"):
+        if "cash" in low and "flow" in low:
             return "Cash Flow"
         return row["statement_type"]
-
     df["statement"] = df.apply(_fix_stmt, axis=1)
     df["statement_type"] = df["statement"]
 
