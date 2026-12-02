@@ -47,9 +47,8 @@ def build_quarterly_dataset(long_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[s
     if long_df.empty:
         return pd.DataFrame(), ["No financial statement records loaded."]
 
-    st.write("statement_type:", long_df["statement_type"].dropna().unique().tolist())
-    st.write("metric_category:", long_df["metric_category"].dropna().unique().tolist())
-    st.write("raw_items_20:", long_df["raw_item_name"].dropna().unique().tolist()[:20])
+    st.write("Companies & statements count:", long_df.groupby(["company", "statement_type"], dropna=False).size().reset_index(name="rows"))
+    st.write("All unique raw_item_name:", long_df["raw_item_name"].dropna().unique().tolist())
 
     base_keys = (
         long_df[["company", "company_name", "period_end_date", "period_dt", "year", "quarter_num", "quarter", "year_quarter", "is_year_end"]]
