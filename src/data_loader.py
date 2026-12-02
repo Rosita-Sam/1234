@@ -38,11 +38,11 @@ def _detect_company(filename: str) -> Tuple[str, str]:
 
 def _detect_statement(filename: str, text_hint: str = "") -> Optional[str]:
     combined = _norm(f"{filename} {text_hint}")
-    if "balance" in combined or "bs" in combined.split("_"):
+    if "balance" in combined or re.search(r"(^|_)bs($|_)", combined):
         return "Balance Sheet"
-    if ("cash" in combined and "flow" in combined) or "cf" in combined.split("_"):
+    if ("cash" in combined and "flow" in combined) or re.search(r"(^|_)cf($|_)", combined):
         return "Cash Flow"
-    if "income" in combined or "satatement" in combined or "statement" in combined or "pnl" in combined.split("_"):
+    if "income" in combined or "satatement" in combined or "statement" in combined or re.search(r"(^|_)pnl($|_)", combined):
         return "Income Statement"
     return None
 
@@ -50,34 +50,41 @@ def _detect_statement(filename: str, text_hint: str = "") -> Optional[str]:
 def _parse_period(val: Any) -> Optional[Dict[str, Any]]:
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return None
+
+    dt: Any = pd.NaT
+
     if isinstance(val, (pd.Timestamp,)):
         dt = val
+    elif isinstance(val, (int, float)):
+        # Ignore bare integers like 2056 or serial numbers unless explicitly a date object
+        return None
     else:
         s = str(val).strip()
         if not s or s.lower() in {"nan", "none", "nat", "total", "ytd", "fy", "annual"}:
             return None
-        dt = pd.to_datetime(s, errors="coerce")
-        if pd.isna(dt):
-            m = re.search(r"\b(20\d{2})\s*[-_/ ]?\s*Q([1-4])\b", s, re.IGNORECASE)
-            if not m:
-                m = re.search(r"\bQ([1-4])\s*[-_/ ]?\s*(20\d{2})\b", s, re.IGNORECASE)
-                if m:
-                    q, year = int(m.group(1)), int(m.group(2))
-                else:
-                    m = None
-            else:
-                year, q = int(m.group(1)), int(m.group(2))
 
-            if m:
+        # Match YYYY-Qn or Qn-YYYY or Qn YYYY
+        m = re.search(r"\b(20\d{2})\s*[-_/ ]?\s*Q([1-4])\b", s, re.IGNORECASE)
+        if m:
+            year, q = int(m.group(1)), int(m.group(2))
+            month_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
+            dt = pd.to_datetime(f"{year}-{month_end}", errors="coerce")
+        else:
+            m2 = re.search(r"\bQ([1-4])\s*[-_/ ]?\s*(20\d{2})\b", s, re.IGNORECASE)
+            if m2:
+                q, year = int(m2.group(1)), int(m2.group(2))
                 month_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
                 dt = pd.to_datetime(f"{year}-{month_end}", errors="coerce")
+            elif re.search(r"(20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]20\d{2}|[A-Za-z]{3,9}\s+\d{1,2},?\s+20\d{2}|[A-Za-z]{3,9}\s+20\d{2})", s):
+                dt = pd.to_datetime(s, errors="coerce")
 
     if pd.isna(dt):
         return None
 
     year = int(dt.year)
-    if year < 2000 or year > 2100:
+    if year < 2000 or year > 2035:
         return None
+
     q = int((dt.month - 1) // 3 + 1)
     return {
         "period_end_date": dt.strftime("%Y-%m-%d"),
@@ -127,8 +134,7 @@ def _extract_rows_from_grid(
     best_header_row = 0
     best_period_cols: Dict[int, Dict[str, Any]] = {}
 
-    # Find the row that contains the most valid period headers
-    for r in range(min(n_rows, 15)):
+    for r in range(min(n_rows, 20)):
         p_cols: Dict[int, Dict[str, Any]] = {}
         for c in range(n_cols):
             p_info = _parse_period(grid.iat[r, c])
@@ -138,7 +144,6 @@ def _extract_rows_from_grid(
             best_period_cols = p_cols
             best_header_row = r
 
-    # Case A: Standard layout (periods in columns, line items in rows)
     if best_period_cols:
         period_col_set = set(best_period_cols.keys())
         candidate_item_cols = [c for c in range(n_cols) if c not in period_col_set]
@@ -157,7 +162,7 @@ def _extract_rows_from_grid(
             if not line_item:
                 continue
 
-            stmt = _detect_statement(default_stmt, line_item) or default_stmt
+            stmt = default_stmt
             for c, p_info in best_period_cols.items():
                 val = _to_float(grid.iat[r, c])
                 if val is None:
@@ -184,7 +189,6 @@ def _extract_rows_from_grid(
                 )
         return records
 
-    # Case B: Transposed layout (periods in rows, line items in columns)
     period_rows: Dict[int, Dict[str, Any]] = {}
     for r in range(n_rows):
         for c in range(min(n_cols, 3)):
@@ -207,7 +211,7 @@ def _extract_rows_from_grid(
             if not line_item:
                 continue
 
-            stmt = _detect_statement(default_stmt, line_item) or default_stmt
+            stmt = default_stmt
             for r, p_info in period_rows.items():
                 val = _to_float(grid.iat[r, c])
                 if val is None:
